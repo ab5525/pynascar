@@ -37,9 +37,23 @@ class NASCARDataProcessor:
                 'laps_completed': i.get('laps_completed'),
                 'points': i.get('points_earned'),
                 'playoff_points': i.get('playoff_points_earned'),
+                'finishing_status': i.get('finishing_status'),
+                'laps_led': i.get('laps_led'),
+                'times_led': i.get('times_led'),
+                'disqualified': i.get('disqualified'),
+                'points_position': i.get('points_position'),
+                'owner': i.get('owner_fullname'),
+                'crew_chief': i.get('crew_chief_fullname'),
                 })
 
-        return pd.DataFrame(driver_results).drop_duplicates().reset_index(drop=True)
+        df = pd.DataFrame(driver_results)
+        if df.empty:
+            return df
+        # The feed sometimes repeats a result. The copies share a result_id but
+        # can differ in points_position, so matching whole rows would miss them.
+        result_ids = pd.Series([i.get('result_id') for i in results], index=df.index)
+        repeated = result_ids.notna() & result_ids.duplicated()
+        return df[~repeated].drop_duplicates().reset_index(drop=True)
     
     @staticmethod
     def process_caution_data(data: Dict[str, Any]) -> pd.DataFrame:

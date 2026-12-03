@@ -76,7 +76,7 @@ race = Race(year, series_id, race_id, reload=False)
 ```
 # Results DataFrames:
 race.results.results - Main race results
-  Columns: driver_id, driver_name, car_number, manufacturer, sponsor, team, team_id, qualifying_order, qualifying_position, qualifying_speed, starting_position, finishing_position, laps_completed, points, playoff_points
+  Columns: driver_id, driver_name, car_number, manufacturer, sponsor, team, team_id, qualifying_order, qualifying_position, qualifying_speed, starting_position, finishing_position, laps_completed, points, playoff_points, finishing_status, laps_led, times_led, disqualified, points_position, owner, crew_chief
 
 race.results.stage_1 - Stage 1 results (when available)
 race.results.stage_2 - Stage 2 results (when available)
