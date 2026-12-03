@@ -77,33 +77,24 @@ class Race:
         self._load_drivers()
 
     def _load_results(self):
-        if (not self.live) and (not self.reload):
+        self._fetched_results = False
+        cached = None if self.live else self._cached_results()
+        if cached is not None and not self.reload and self._is_final(cached["results"]):
             print(f"Reading from Cache for {self.metadata.year}-{self.metadata.series_id}-{self.metadata.race_id}")
-
-            cached_results = load_df("results", year=self.metadata.year, series_id=self.metadata.series_id, race_id=self.metadata.race_id)
-            cached_cautions = load_df("cautions", year=self.metadata.year, series_id=self.metadata.series_id, race_id=self.metadata.race_id)
-            cached_lead_changes = load_df("lead_changes", year=self.metadata.year, series_id=self.metadata.series_id, race_id=self.metadata.race_id)
-            cached_stage1 = load_df("stage_1_results", year=self.metadata.year, series_id=self.metadata.series_id, race_id=self.metadata.race_id)
-            cached_stage2 = load_df("stage_2_results", year=self.metadata.year, series_id=self.metadata.series_id, race_id=self.metadata.race_id)
-            cached_stage3 = load_df("stage_3_results", year=self.metadata.year, series_id=self.metadata.series_id, race_id=self.metadata.race_id)
-
-            if cached_results is not None and not cached_results.empty:
-                self.results.results = cached_results
-                self.results.stage_1 = cached_stage1 if cached_stage1 is not None else pd.DataFrame()
-                self.results.stage_2 = cached_stage2 if cached_stage2 is not None else pd.DataFrame()
-                self.results.stage_3 = cached_stage3 if cached_stage3 is not None else pd.DataFrame()
-                self.results.cautions = cached_cautions if cached_cautions is not None else pd.DataFrame()
-                self.results.lead_changes = cached_lead_changes if cached_lead_changes is not None else pd.DataFrame()
-                self.metadata.winner = self._get_winner_name()
-                return
+            self._use_cached_results(cached)
+            return
 
         print(f"Fetching Data for {self.metadata.year}-{self.metadata.series_id}-{self.metadata.race_id}")
         race_data = self.api.get_race_data(year = self.metadata.year, series_id = self.metadata.series_id,
                                            race_id=self.metadata.race_id, live=self.live)
         if race_data is None:
             print(f"Failed to fetch race data for: {self.metadata.year}-{self.metadata.series_id}-{self.metadata.race_id}")
+            # A failed request is not a reason to drop what is on disk.
+            if cached is not None:
+                self._use_cached_results(cached)
             return
-        
+        self._fetched_results = True
+
         weekend_race = race_data.get('weekend_race', [])
         if weekend_race:
             race = weekend_race[0]
@@ -116,6 +107,61 @@ class Race:
             self._process_weekend_run_results(weekend_runs)
         
     
+    _RESULT_FRAMES = {
+        "results": "results", "stage_1_results": "stage_1", "stage_2_results": "stage_2",
+        "stage_3_results": "stage_3", "cautions": "cautions", "lead_changes": "lead_changes",
+        "practice": "practice", "qualifying": "qualifying",
+    }
+    _CACHED_METADATA = (
+        "name", "distance", "scheduled_laps", "stage_1_laps", "stage_2_laps", "stage_3_laps",
+        "track_name", "race_time", "entrant_num", "restrictor_plate",
+    )
+
+    def _ids(self) -> Dict[str, Any]:
+        return dict(year=self.metadata.year, series_id=self.metadata.series_id, race_id=self.metadata.race_id)
+
+    def _cached_results(self) -> Optional[Dict[str, pd.DataFrame]]:
+        """Every results-side frame on disk, or None when there are no cached results."""
+        results = load_df("results", **self._ids())
+        if results is None or results.empty:
+            return None
+        frames = {key: load_df(key, **self._ids()) for key in self._RESULT_FRAMES if key != "results"}
+        frames["results"] = results
+        frames["metadata"] = load_df("metadata", **self._ids())
+        return frames
+
+    def _use_cached_results(self, cached: Dict[str, pd.DataFrame]) -> None:
+        for key, attr in self._RESULT_FRAMES.items():
+            frame = cached.get(key)
+            setattr(self.results, attr, frame if frame is not None else pd.DataFrame())
+        metadata = cached.get("metadata")
+        if metadata is not None and not metadata.empty:
+            row = metadata.iloc[0]
+            for name in self._CACHED_METADATA:
+                value = row.get(name)
+                if value is not None and pd.notna(value):
+                    setattr(self.metadata, name, value.item() if hasattr(value, "item") else value)
+        self.metadata.winner = self._get_winner_name()
+
+    @staticmethod
+    def _is_final(results: pd.DataFrame) -> bool:
+        """True once somebody has a finishing position.
+
+        Before a race the weekend feed lists the entries with position 0. Those
+        rows are worth having, but they are not the result, so a cached copy
+        of them must not stand in for it.
+        """
+        if results is None or results.empty or "finishing_position" not in results.columns:
+            return False
+        return bool((pd.to_numeric(results["finishing_position"], errors="coerce") >= 1).any())
+
+    def _save(self, key: str, frame: pd.DataFrame) -> None:
+        if not self.live:
+            save_df(key, frame, **self._ids())
+
+    def _save_metadata(self) -> None:
+        self._save("metadata", pd.DataFrame([{name: getattr(self.metadata, name) for name in self._CACHED_METADATA}]))
+
     def _recover_results_from_loop_stats(self):
         loop_data = self.api.get_driver_stat_data(
             self.metadata.year, self.metadata.series_id, self.metadata.race_id
@@ -166,8 +212,8 @@ class Race:
             "loop positions may not reflect post-race penalties.",
             stacklevel=2,
         )
-        save_df("results", self.results.results, year=self.metadata.year,
-                series_id=self.metadata.series_id, race_id=self.metadata.race_id)
+        self._save("results", self.results.results)
+        self._save_metadata()
 
     def _update_metadata(self, weekend_data: Dict) -> None:
         self.metadata.name = weekend_data.get('race_name')
@@ -201,15 +247,16 @@ class Race:
                     stage_df['driver_name'] = stage_df['driver_name'].map(normalize_name)
                 setattr(self.results, f"stage_{stage_num}", stage_df)
 
-        if not self.live and not self.results.results.empty:
-            save_df("results", self.results.results, year=self.metadata.year, series_id=self.metadata.series_id, race_id=self.metadata.race_id)
-            save_df("cautions", self.results.cautions, year=self.metadata.year, series_id=self.metadata.series_id, race_id=self.metadata.race_id)
-            save_df("lead_changes", self.results.lead_changes, year=self.metadata.year, series_id=self.metadata.series_id, race_id=self.metadata.race_id)
-            save_df('stage_1_results', self.results.stage_1, year=self.metadata.year, series_id=self.metadata.series_id, race_id=self.metadata.race_id)
-            save_df('stage_2_results', self.results.stage_2, year=self.metadata.year, series_id=self.metadata.series_id, race_id=self.metadata.race_id)
-            # Disabled because most races don't have a stage 3 in data. Only Charlotte which normally has 4
-            # if self.results.stage_3 is not None:
-            #     save_df('stage_3_results', self.results.stage_3, year=self.metadata.year, series_id=self.metadata.series_id, race_id=self.metadata.race_id)
+        if not self.results.results.empty:
+            self._save("results", self.results.results)
+            self._save("cautions", self.results.cautions)
+            self._save("lead_changes", self.results.lead_changes)
+            self._save('stage_1_results', self.results.stage_1)
+            self._save('stage_2_results', self.results.stage_2)
+            # Only the 600-mile race has a third stage in the feed.
+            if not self.results.stage_3.empty:
+                self._save('stage_3_results', self.results.stage_3)
+            self._save_metadata()
 
     def _get_winner_name(self) -> str:
         """Get the name of the race winner."""
@@ -223,11 +270,10 @@ class Race:
         practice, qualifying = self.data_processor.process_practice_qualifying_data(run_data)
         self.results.qualifying = self._name_run_rows(qualifying)
         self.results.practice = self._name_run_rows(practice)
-        if not self.live:
-            if not self.results.practice.empty:
-                save_df("practice",  self.results.practice, year=self.metadata.year, series_id=self.metadata.series_id, race_id=self.metadata.race_id)
-            if not self.results.qualifying.empty:
-                save_df("qualifying", self.results.qualifying, year=self.metadata.year, series_id=self.metadata.series_id, race_id=self.metadata.race_id)
+        if not self.results.practice.empty:
+            self._save("practice", self.results.practice)
+        if not self.results.qualifying.empty:
+            self._save("qualifying", self.results.qualifying)
 
     def _name_run_rows(self, runs: pd.DataFrame) -> pd.DataFrame:
         """Give practice and qualifying rows the names the results frame uses."""
@@ -241,24 +287,39 @@ class Race:
         runs.loc[unnamed, 'driver_name'] = runs.loc[unnamed, 'driver_id'].map(id_to_name)
         return runs
 
-    def _load_telemetry(self):
-        if (not self.live) and (not self.reload):
-            cached_laps = load_df("laps", year=self.metadata.year, series_id=self.metadata.series_id, race_id=self.metadata.race_id)
-            self.telemetry.lap_times = cached_laps if cached_laps is not None else pd.DataFrame()
-        else:
-            self._fetch_lap_times()
+    def _from_cache(self) -> bool:
+        """Whether telemetry and driver stats come from the cache rather than the feeds.
 
-        if (not self.live) and (not self.reload):
-            cached_pit_stops = load_df("pit_stops", year=self.metadata.year, series_id=self.metadata.series_id, race_id=self.metadata.race_id)
+        They are fetched for a live race, on reload, and the first time a
+        finished race is loaded: until then there is nothing on disk to read.
+        """
+        if self.live or self.reload:
+            return False
+        return not (self._fetched_results and self._is_final(self.results.results))
+
+    def _load_telemetry(self):
+        if self._from_cache():
+            cached_laps = load_df("laps", **self._ids())
+            self.telemetry.lap_times = cached_laps if cached_laps is not None else pd.DataFrame()
+            cached_pit_stops = load_df("pit_stops", **self._ids())
             self.telemetry.pit_stops = cached_pit_stops if cached_pit_stops is not None else pd.DataFrame()
-        else:
-            self._fetch_pit_stops()
-        
-        if (not self.live) and (not self.reload):
-            cached_events = load_df("events", year=self.metadata.year, series_id=self.metadata.series_id, race_id=self.metadata.race_id)
+            cached_events = load_df("events", **self._ids())
             self.telemetry.events = cached_events if cached_events is not None else pd.DataFrame()
         else:
+            self._fetch_lap_times()
+            self._fetch_pit_stops()
             self._fetch_event_notes()
+            self._keep_cached(self.telemetry, {"laps": "lap_times", "pit_stops": "pit_stops", "events": "events"})
+
+    def _keep_cached(self, holder, frames: Dict[str, str]) -> None:
+        """After a fetch that returned nothing, fall back to what is on disk."""
+        if self.live:
+            return
+        for key, attr in frames.items():
+            if getattr(holder, attr).empty:
+                cached = load_df(key, **self._ids())
+                if cached is not None:
+                    setattr(holder, attr, cached)
 
     def _fetch_lap_times(self):
         """Fetch lap times for the specified race ID."""
@@ -280,8 +341,10 @@ class Race:
             by_name = pd.to_numeric(laps['driver_name'].map(name_to_id), errors='coerce')
             laps['driver_id'] = feed_id.where(feed_id > 0, by_name).astype('Int64')
 
-        if not self.live:
-            save_df("laps", self.telemetry.lap_times, year=self.metadata.year, series_id=self.metadata.series_id, race_id=self.metadata.race_id)
+        # A failed request leaves the cache as it was: writing the empty frame
+        # would replace good data and read back as "no laps" from then on.
+        if lap_data:
+            self._save("laps", self.telemetry.lap_times)
     
     def _fetch_pit_stops(self):
         pit_data = self.api.get_pit_stop_data(
@@ -326,8 +389,8 @@ class Race:
                 )
                 self.telemetry.pit_stops = pd.DataFrame()
 
-        if not self.live:
-            save_df("pit_stops", self.telemetry.pit_stops, year=self.metadata.year, series_id=self.metadata.series_id, race_id=self.metadata.race_id)
+        if pit_data:
+            self._save("pit_stops", self.telemetry.pit_stops)
 
     def _fetch_event_notes(self):
         """ Fetch lap events and flags"""
@@ -340,21 +403,19 @@ class Race:
         if event_data:
             self.telemetry.events = self.data_processor.process_event_notes_data(event_data)
 
-        if not self.live:
-            save_df("events", self.telemetry.events, year=self.metadata.year, series_id=self.metadata.series_id, race_id=self.metadata.race_id)
+        if event_data:
+            self._save("events", self.telemetry.events)
 
     def _load_drivers(self):
-        if (not self.live) and (not self.reload):
-            cached_driver_stats = load_df("driver_stats", year=self.metadata.year, series_id=self.metadata.series_id, race_id=self.metadata.race_id)
+        if self._from_cache():
+            cached_driver_stats = load_df("driver_stats", **self._ids())
             self.driver_data.drivers = cached_driver_stats if cached_driver_stats is not None else pd.DataFrame()
-        else:
-            self._fetch_driver_stats()
-
-        if (not self.live) and (not self.reload):
-            cached_driver_stats_advanced = load_df("driver_stats_advanced", year=self.metadata.year, series_id=self.metadata.series_id, race_id=self.metadata.race_id)
+            cached_driver_stats_advanced = load_df("driver_stats_advanced", **self._ids())
             self.driver_data.driver_stats_advanced = cached_driver_stats_advanced if cached_driver_stats_advanced is not None else pd.DataFrame()
         else:
+            self._fetch_driver_stats()
             self._fetch_adv_driver_stats()
+            self._keep_cached(self.driver_data, {"driver_stats": "drivers", "driver_stats_advanced": "driver_stats_advanced"})
 
     def _fetch_driver_stats(self):
         driver_stats_data = self.api.get_driver_stat_data(
@@ -374,8 +435,8 @@ class Race:
                 )
             name_map = name_map_df.set_index('driver_id')['driver_name']
             self.driver_data.drivers['driver_name'] = self.driver_data.drivers['driver_id'].astype('Int64').map(name_map)
-        if not self.live:
-                save_df("driver_stats", self.driver_data.drivers, year=self.metadata.year, series_id=self.metadata.series_id, race_id=self.metadata.race_id)
+        if driver_stats_data:
+            self._save("driver_stats", self.driver_data.drivers)
     
     def _fetch_adv_driver_stats(self):
         adv_driver_stats_data = self.api.get_advanced_driver_stat_data(
@@ -405,5 +466,4 @@ class Race:
                 self.driver_data.driver_stats_advanced = pd.DataFrame()
 
 
-        if not self.live:
-            save_df("driver_stats_advanced", self.driver_data.driver_stats_advanced, year=self.metadata.year, series_id=self.metadata.series_id, race_id=self.metadata.race_id)
+        self._save("driver_stats_advanced", self.driver_data.driver_stats_advanced)

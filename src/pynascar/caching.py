@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 from pathlib import Path
+import os
 import re
 import pandas as pd
 from .config import get_settings
@@ -17,12 +18,14 @@ def _seg(v) -> str:
         raise ValueError("year, series_id, and race_id must be provided")
     return _sanitize(str(v))
 
+def _race_dir(year, series_id, race_id) -> Path:
+    return Path(get_settings().cache_dir) / _seg(year) / _seg(series_id) / _seg(race_id)
+
 def race_cache_dir(year, series_id, race_id) -> Path:
     """
     <cache_dir>/<year>/<series_id>/<race_id>
     """
-    s = get_settings()
-    d = Path(s.cache_dir) / _seg(year) / _seg(series_id) / _seg(race_id)
+    d = _race_dir(year, series_id, race_id)
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -30,7 +33,43 @@ def _cache_path(key: str, year, series_id, race_id, fmt: str | None = None) -> P
     s = get_settings()
     fmt = (fmt or s.df_format).lower()
     ext = ".parquet" if fmt == "parquet" else ".csv"
-    return race_cache_dir(year, series_id, race_id) / f"{_sanitize(key)}{ext}"
+    # Only a write creates the directory: a lookup, or a save with caching
+    # off, must not leave empty folders behind.
+    return _race_dir(year, series_id, race_id) / f"{_sanitize(key)}{ext}"
+
+def _write(df: pd.DataFrame, path: Path, fmt: str, parquet_hint: str) -> None:
+    """Write through a temp file, so a reader or an interrupted run never sees half a file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        if fmt == "parquet":
+            try:
+                df.to_parquet(tmp, index=False)
+            except Exception as e:
+                raise RuntimeError(parquet_hint) from e
+        elif fmt == "csv":
+            df.to_csv(tmp, index=False)
+        else:
+            raise ValueError("Unsupported format. Use 'csv' or 'parquet'.")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+def _read(path: Path, fmt: str) -> pd.DataFrame:
+    if fmt == "parquet":
+        try:
+            return pd.read_parquet(path)
+        except Exception as e:
+            raise RuntimeError("Failed to read parquet. Install 'pyarrow' or use 'csv'.") from e
+    elif fmt == "csv":
+        try:
+            # Car numbers are text: read as numbers, "00" and "0" become one car.
+            return pd.read_csv(path, dtype={"car_number": str})
+        except pd.errors.EmptyDataError:
+            # An empty frame has no header row to write.
+            return pd.DataFrame()
+    else:
+        raise ValueError("Unsupported format. Use 'csv' or 'parquet'.")
 
 def save_df(key: str, df: pd.DataFrame, *, year, series_id, race_id, fmt: str | None = None) -> Path:
     """
@@ -44,17 +83,7 @@ def save_df(key: str, df: pd.DataFrame, *, year, series_id, race_id, fmt: str | 
         return path  # no-op but return target path
 
     fmt = (fmt or s.df_format).lower()
-    if fmt == "parquet":
-        try:
-            df.to_parquet(path, index=False)
-        except Exception as e:
-            raise RuntimeError(
-                "Failed to write parquet. Install 'pyarrow' or set df_format='csv' via set_options()."
-            ) from e
-    elif fmt == "csv":
-        df.to_csv(path, index=False)
-    else:
-        raise ValueError("Unsupported format. Use 'csv' or 'parquet'.")
+    _write(df, path, fmt, "Failed to write parquet. Install 'pyarrow' or set df_format='csv' via set_options().")
     return path
 
 def load_df(key: str, *, year, series_id, race_id, fmt: str | None = None) -> pd.DataFrame | None:
@@ -69,16 +98,7 @@ def load_df(key: str, *, year, series_id, race_id, fmt: str | None = None) -> pd
     if not path.exists():
         return None
 
-    fmt = (fmt or s.df_format).lower()
-    if fmt == "parquet":
-        try:
-            return pd.read_parquet(path)
-        except Exception as e:
-            raise RuntimeError("Failed to read parquet. Install 'pyarrow' or use 'csv'.") from e
-    elif fmt == "csv":
-        return pd.read_csv(path)
-    else:
-        raise ValueError("Unsupported format. Use 'csv' or 'parquet'.")
+    return _read(path, (fmt or s.df_format).lower())
 
 def has_df(key: str, *, year, series_id, race_id, fmt: str | None = None) -> bool:
     return _cache_path(key, year, series_id, race_id, fmt).exists()
@@ -94,7 +114,7 @@ def clear_race(year, series_id, race_id) -> bool:
     """
     Delete <cache_dir>/<year>/<series_id>/<race_id> and prune empty parents.
     """
-    d = race_cache_dir(year, series_id, race_id)
+    d = _race_dir(year, series_id, race_id)
     removed = False
     if d.exists():
         for p in d.glob("*"):
@@ -128,7 +148,7 @@ def _schedule_cache_path(year, series_id, fmt: str | None = None) -> Path:
     s = get_settings()
     fmt = (fmt or s.df_format).lower()
     ext = ".parquet" if fmt == "parquet" else ".csv"
-    return schedule_cache_dir(year) / f"{_sanitize(str(series_id))}{ext}"
+    return Path(s.cache_dir) / "schedule" / _seg(year) / f"{_sanitize(str(series_id))}{ext}"
 
 def save_schedule(df: pd.DataFrame, *, year, series_id, fmt: str | None = None) -> Path:
     """
@@ -142,15 +162,7 @@ def save_schedule(df: pd.DataFrame, *, year, series_id, fmt: str | None = None) 
         return path  # no-op
 
     fmt = (fmt or s.df_format).lower()
-    if fmt == "parquet":
-        try:
-            df.to_parquet(path, index=False)
-        except Exception as e:
-            raise RuntimeError("Failed to write parquet. Install 'pyarrow' or set df_format='csv'.") from e
-    elif fmt == "csv":
-        df.to_csv(path, index=False)
-    else:
-        raise ValueError("Unsupported format. Use 'csv' or 'parquet'.")
+    _write(df, path, fmt, "Failed to write parquet. Install 'pyarrow' or set df_format='csv'.")
     return path
 
 def load_schedule(*, year, series_id, fmt: str | None = None) -> pd.DataFrame | None:
@@ -165,16 +177,7 @@ def load_schedule(*, year, series_id, fmt: str | None = None) -> pd.DataFrame | 
     if not path.exists():
         return None
 
-    fmt = (fmt or s.df_format).lower()
-    if fmt == "parquet":
-        try:
-            return pd.read_parquet(path)
-        except Exception as e:
-            raise RuntimeError("Failed to read parquet. Install 'pyarrow' or use 'csv'.") from e
-    elif fmt == "csv":
-        return pd.read_csv(path)
-    else:
-        raise ValueError("Unsupported format. Use 'csv' or 'parquet'.")
+    return _read(path, (fmt or s.df_format).lower())
 
 def has_schedule(*, year, series_id, fmt: str | None = None) -> bool:
     return _schedule_cache_path(year, series_id, fmt).exists()
@@ -199,7 +202,7 @@ def _drivers_cache_path(year, series_id, name: str, fmt: str | None = None) -> P
     s = get_settings()
     fmt = (fmt or s.df_format).lower()
     ext = ".parquet" if fmt == "parquet" else ".csv"
-    return drivers_cache_dir(year) / f"{_sanitize(str(series_id))}_{_sanitize(name)}{ext}"
+    return Path(s.cache_dir) / "drivers" / _seg(year) / f"{_sanitize(str(series_id))}_{_sanitize(name)}{ext}"
 
 def save_drivers_df(df: pd.DataFrame, *, year, series_id, name: str, fmt: str | None = None) -> Path:
     """
@@ -212,15 +215,7 @@ def save_drivers_df(df: pd.DataFrame, *, year, series_id, name: str, fmt: str | 
     if not (s.cache_enabled and s.df_cache_enabled):
         return path
     fmt = (fmt or s.df_format).lower()
-    if fmt == "parquet":
-        try:
-            df.to_parquet(path, index=False)
-        except Exception as e:
-            raise RuntimeError("Failed to write parquet. Install 'pyarrow' or set df_format='csv'.") from e
-    elif fmt == "csv":
-        df.to_csv(path, index=False)
-    else:
-        raise ValueError("Unsupported format. Use 'csv' or 'parquet'.")
+    _write(df, path, fmt, "Failed to write parquet. Install 'pyarrow' or set df_format='csv'.")
     return path
 
 def load_drivers_df(*, year, series_id, name: str, fmt: str | None = None) -> pd.DataFrame | None:
@@ -233,16 +228,7 @@ def load_drivers_df(*, year, series_id, name: str, fmt: str | None = None) -> pd
     path = _drivers_cache_path(year, series_id, name, fmt)
     if not path.exists():
         return None
-    fmt = (fmt or s.df_format).lower()
-    if fmt == "parquet":
-        try:
-            return pd.read_parquet(path)
-        except Exception as e:
-            raise RuntimeError("Failed to read parquet. Install 'pyarrow' or use 'csv'.") from e
-    elif fmt == "csv":
-        return pd.read_csv(path)
-    else:
-        raise ValueError("Unsupported format. Use 'csv' or 'parquet'.")
+    return _read(path, (fmt or s.df_format).lower())
 
 def has_drivers_df(*, year, series_id, name: str, fmt: str | None = None) -> bool:
     return _drivers_cache_path(year, series_id, name, fmt).exists()
