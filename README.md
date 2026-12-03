@@ -41,12 +41,12 @@ schedule.data.head()
 race = Race(year, series_id, race_id, reload=True)
 race.telemetry.lap_times.head()
 race.telemetry.pit_stops.head()
-race.events.head()
+race.telemetry.events.head()
 
 # Driver season aggregates
 dd = DriversData.build(2025, 1, use_cache_only=False)
 summary = dd.to_dataframe()
-summary.sort_values("season_avg_position").head()
+summary.sort_values("avg_position").head()
 ```
 
 ## Available Classes
