@@ -44,7 +44,20 @@ tracks_map = {
     "Kansas Speedway": "intermediate",
     "Bristol Motor Speedway Dirt": "short track",
     "Martinsville Speedway": "short track",
-    "Phoenix Raceway": "short track"
+    "Phoenix Raceway": "short track",
+    # Former names and tracks that have left or joined the schedule
+    "Kentucky Speedway": "intermediate",
+    "Chicagoland Speedway": "intermediate",
+    "Gateway Motorsports Park": "intermediate",
+    "World Wide Technology Raceway at Gateway": "intermediate",
+    "ISM Raceway": "short track",
+    "Phoenix International Raceway": "short track",
+    "Richmond International Raceway": "short track",
+    "Eldora Speedway": "short track",
+    "Canadian Tire Motorsport Park": "road course",
+    "Daytona International Speedway Road Course": "road course",
+    "San Diego Street Course": "road course",
+    "Grand Prix of St. Petersburg": "road course"
 }
 
 tracks_by_type = {
@@ -70,7 +83,11 @@ tracks_by_type = {
         "Milwaukee Mile Speedway",
         "Texas Motor Speedway",
         "Atlanta Motor Speedway",
-        "Kansas Speedway"
+        "Kansas Speedway",
+        "Kentucky Speedway",
+        "Chicagoland Speedway",
+        "Gateway Motorsports Park",
+        "World Wide Technology Raceway at Gateway"
     ],
     "short track": [
         "Bowman Gray Stadium",
@@ -84,7 +101,11 @@ tracks_by_type = {
         "Lucas Oil Indianapolis Raceway Park",
         "Bristol Motor Speedway Dirt",
         "Martinsville Speedway",
-        "Phoenix Raceway"
+        "Phoenix Raceway",
+        "ISM Raceway",
+        "Phoenix International Raceway",
+        "Richmond International Raceway",
+        "Eldora Speedway"
     ],
     "road course": [
         "Road America",
@@ -98,6 +119,10 @@ tracks_by_type = {
         "Chicago Street Race",
         "Autódromo Hermanos Rodríguez",
         "Charlotte Motor Speedway Road Course",
-        "Indianapolis Motor Speedway Road Course"
+        "Indianapolis Motor Speedway Road Course",
+        "Canadian Tire Motorsport Park",
+        "Daytona International Speedway Road Course",
+        "San Diego Street Course",
+        "Grand Prix of St. Petersburg"
     ]
 }
