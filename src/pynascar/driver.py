@@ -4,6 +4,7 @@ from typing import Dict, Optional, List
 import pandas as pd
 import math
 import time
+import warnings
 
 from .caching import load_df, load_drivers_df, save_drivers_df
 from .schedule import Schedule
@@ -91,8 +92,11 @@ class Driver:
         if driver_row.empty:
             return
 
-        row = driver_row.iloc[0]
-        
+        # A driver can be listed twice: a withdrawn entry (position 0) and the
+        # car actually raced. Take the one that ran.
+        ran = driver_row[pd.to_numeric(driver_row.get('finishing_position'), errors='coerce') >= 1]
+        row = (ran if not ran.empty else driver_row).iloc[0]
+
         # Update driver info from latest race data
         for attr, col in [('name', 'driver_name'), ('team', 'team'), 
                          ('car_number', 'car_number'), ('manufacturer', 'manufacturer')]:
@@ -178,8 +182,9 @@ class Driver:
             return pd.Series(dtype="float64")
 
         df = pd.DataFrame(list(self.race_data.values()))
-        numeric_cols = df.select_dtypes(include=['number']).columns
-        
+        # race_id is a label; its average means nothing.
+        numeric_cols = df.select_dtypes(include=['number']).columns.drop('race_id', errors='ignore')
+
         # Basic averages
         stats = df[numeric_cols].mean()
         
@@ -249,11 +254,13 @@ class DriversData:
 
         # Schedule returns newest first. Process oldest first so current
         # driver information comes from the latest nonblank result.
+        not_cached = 0
         for race_id in reversed(race_ids):
             try:
                 # Check cache first
                 results_cached = load_df("results", year=year, series_id=series_id, race_id=race_id)
                 if (results_cached is None or results_cached.empty) and use_cache_only:
+                    not_cached += 1
                     continue
 
                 should_reload = reload_cache or (results_cached is None or results_cached.empty)
@@ -267,6 +274,11 @@ class DriversData:
                 if res.empty or 'driver_id' not in res.columns:
                     continue
 
+                # Entries that never took the start are listed with position
+                # 0. They did not race, so they get no row for this race: one
+                # would count as a start, a top five and a top ten.
+                if 'finishing_position' in res.columns:
+                    res = res[pd.to_numeric(res['finishing_position'], errors='coerce') >= 1]
                 driver_ids = pd.to_numeric(res['driver_id'], errors='coerce').dropna().astype(int).unique()
                 
                 lap_analysis = _analyze_laps(race.telemetry.lap_times)
@@ -281,6 +293,12 @@ class DriversData:
                 print(f"Error processing race {race_id}: {e}")
                 continue
 
+        if not_cached:
+            warnings.warn(
+                f"{not_cached} of {len(race_ids)} finished races are not in the cache and were skipped. "
+                "Pass use_cache_only=False to fetch them.",
+                stacklevel=2,
+            )
         return instance
 
     def to_dataframe(self, min_participation: float = 0.2) -> pd.DataFrame:
