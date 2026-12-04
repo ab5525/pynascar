@@ -4,6 +4,7 @@ from typing import Dict, Optional, List
 import pandas as pd
 import math
 import time
+import warnings
 
 from .caching import load_df, load_drivers_df, save_drivers_df
 from .schedule import Schedule
@@ -52,10 +53,15 @@ class Driver:
     pit_stops_df: pd.DataFrame = field(default_factory=pd.DataFrame)
 
     def add_race_data(
-        self, race: Race, race_id: int, *, _lap_analysis: Optional[Dict[int, Dict]] = None
+        self, race: Race, race_id: int, *, exhibition: bool = False,
+        _lap_analysis: Optional[Dict[int, Dict]] = None
     ) -> None:
-        """Extract all driver data from a Race object."""
-        race_metrics = {'race_id': race_id}
+        """Extract all driver data from a Race object.
+
+        exhibition marks a non-points race (the Clash, a Duel, the All-Star
+        weekend), which the season statistics do not count as a start.
+        """
+        race_metrics = {'race_id': race_id, 'exhibition': bool(exhibition)}
 
         # Basic results and driver info
         self._add_results_data(race, race_metrics)
@@ -91,8 +97,11 @@ class Driver:
         if driver_row.empty:
             return
 
-        row = driver_row.iloc[0]
-        
+        # A driver can be listed twice: a withdrawn entry (position 0) and the
+        # car actually raced. Take the one that ran.
+        ran = driver_row[pd.to_numeric(driver_row.get('finishing_position'), errors='coerce') >= 1]
+        row = (ran if not ran.empty else driver_row).iloc[0]
+
         # Update driver info from latest race data
         for attr, col in [('name', 'driver_name'), ('team', 'team'), 
                          ('car_number', 'car_number'), ('manufacturer', 'manufacturer')]:
@@ -177,19 +186,25 @@ class Driver:
         if not self.race_data:
             return pd.Series(dtype="float64")
 
-        df = pd.DataFrame(list(self.race_data.values()))
-        numeric_cols = df.select_dtypes(include=['number']).columns
-        
+        every_race = pd.DataFrame(list(self.race_data.values()))
+        # An exhibition race is not a start, so it stays out of the counts
+        # and averages. Its points still count: the Duels pay them.
+        df = every_race
+        if 'exhibition' in df.columns:
+            df = df[~df['exhibition'].eq(True)]
+        # race_id is a label; its average means nothing.
+        numeric_cols = df.select_dtypes(include=['number']).columns.drop('race_id', errors='ignore')
+
         # Basic averages
         stats = df[numeric_cols].mean()
         
         # Special calculations
-        stats['total_races'] = len(self.race_data)
+        stats['total_races'] = len(df)
         
-        if 'points' in df.columns:
-            stats['total_points'] = df['points'].sum()
-        if 'playoff_points' in df.columns:
-            stats['total_playoff_points'] = df['playoff_points'].sum()
+        if 'points' in every_race.columns:
+            stats['total_points'] = every_race['points'].sum()
+        if 'playoff_points' in every_race.columns:
+            stats['total_playoff_points'] = every_race['playoff_points'].sum()
         if 'finishing_position' in df.columns:
             stats['wins'] = (df['finishing_position'] == 1).sum()
             stats['top5s'] = (df['finishing_position'] <= 5).sum()
@@ -224,6 +239,7 @@ class DriversData:
     series_id: int
     drivers: Dict[int, Driver] = field(default_factory=dict)
     race_ids: List[int] = field(default_factory=list)
+    exhibition_race_ids: List[int] = field(default_factory=list)
 
     @classmethod
     def build(
@@ -246,14 +262,24 @@ class DriversData:
         race_id_col = 'race_id' if 'race_id' in finished_races.columns else 'id'
         race_ids = pd.to_numeric(finished_races[race_id_col], errors='coerce').dropna().astype(int).tolist()
         instance.race_ids = race_ids
+        # race_type_id is 1 for a points race. The Clash, the Duels and the
+        # All-Star weekend are 2.
+        if 'race_type_id' in finished_races.columns:
+            race_type = pd.to_numeric(finished_races['race_type_id'], errors='coerce')
+            instance.exhibition_race_ids = pd.to_numeric(
+                finished_races.loc[race_type.notna() & (race_type != 1), race_id_col], errors='coerce'
+            ).dropna().astype(int).tolist()
+        exhibitions = set(instance.exhibition_race_ids)
 
         # Schedule returns newest first. Process oldest first so current
         # driver information comes from the latest nonblank result.
+        not_cached = 0
         for race_id in reversed(race_ids):
             try:
                 # Check cache first
                 results_cached = load_df("results", year=year, series_id=series_id, race_id=race_id)
                 if (results_cached is None or results_cached.empty) and use_cache_only:
+                    not_cached += 1
                     continue
 
                 should_reload = reload_cache or (results_cached is None or results_cached.empty)
@@ -267,6 +293,11 @@ class DriversData:
                 if res.empty or 'driver_id' not in res.columns:
                     continue
 
+                # Entries that never took the start are listed with position
+                # 0. They did not race, so they get no row for this race: one
+                # would count as a start, a top five and a top ten.
+                if 'finishing_position' in res.columns:
+                    res = res[pd.to_numeric(res['finishing_position'], errors='coerce') >= 1]
                 driver_ids = pd.to_numeric(res['driver_id'], errors='coerce').dropna().astype(int).unique()
                 
                 lap_analysis = _analyze_laps(race.telemetry.lap_times)
@@ -274,13 +305,20 @@ class DriversData:
                     if driver_id not in instance.drivers:
                         instance.drivers[driver_id] = Driver(driver_id=driver_id)
                     instance.drivers[driver_id].add_race_data(
-                        race, race_id, _lap_analysis=lap_analysis
+                        race, race_id, exhibition=race_id in exhibitions,
+                        _lap_analysis=lap_analysis
                     )
 
             except Exception as e:
                 print(f"Error processing race {race_id}: {e}")
                 continue
 
+        if not_cached:
+            warnings.warn(
+                f"{not_cached} of {len(race_ids)} finished races are not in the cache and were skipped. "
+                "Pass use_cache_only=False to fetch them.",
+                stacklevel=2,
+            )
         return instance
 
     def to_dataframe(self, min_participation: float = 0.2) -> pd.DataFrame:
@@ -292,8 +330,9 @@ class DriversData:
         df = pd.DataFrame(rows)
 
         # Apply minimum participation filter
-        if min_participation > 0 and self.race_ids:
-            min_races = max(1, math.ceil(min_participation * len(self.race_ids)))
+        points_races = len(set(self.race_ids) - set(self.exhibition_race_ids))
+        if min_participation > 0 and points_races:
+            min_races = max(1, math.ceil(min_participation * points_races))
             df = df[df['total_races'].fillna(0) >= min_races]
 
         return df
