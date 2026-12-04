@@ -107,8 +107,14 @@ class NASCARDataProcessor:
         quali_res = []
         for event in data:
             name = (event.get('run_name') or '').lower()
-            for run in event.get('results', []):
-                if "practice" in name:
+            # run_type says what the session was (1 practice, 2 qualifying).
+            # Run names are free text: "... Pole Qualifying - Round 1",
+            # "cup qaul", "final p ractice". Fall back to them without a type.
+            run_type = event.get('run_type')
+            if run_type not in (1, 2):
+                run_type = 1 if "practice" in name else 2 if "qualifying" in name else None
+            for run in event.get('results') or []:
+                if run_type == 1:
                     practice_res.append({
                         'driver_id': run.get('driver_id'),
                         'driver_name': run.get('driver_name'),
@@ -121,7 +127,7 @@ class NASCARDataProcessor:
                         'delta_to_leader': run.get('delta_leader')
                     })
 
-                if "pole_qualifying" in name:
+                if run_type == 2:
                     quali_res.append({
                         'driver_id': run.get('driver_id'),
                         'driver_name': run.get('driver_name'),
@@ -155,6 +161,7 @@ class NASCARDataProcessor:
                 manufacturer = i.get('Manufacturer')
                 for j in i.get('Laps') or []:
                     lap_times.append({
+                        'driver_id': i.get('NASCARDriverID'),
                         'driver_name': driver,
                         'car_number': number,
                         'manufacturer': manufacturer,
@@ -167,7 +174,8 @@ class NASCARDataProcessor:
         if laps.empty:
             return laps
         laps['Lap'] = pd.to_numeric(laps['Lap'], errors='coerce').astype('Int64')
-        laps['lap_time'] = pd.to_timedelta(laps['lap_time'], errors='coerce')
+        # LapTime is in seconds; without a unit pandas reads nanoseconds.
+        laps['lap_time'] = pd.to_timedelta(pd.to_numeric(laps['lap_time'], errors='coerce'), unit='s')
         laps['lap_speed'] = pd.to_numeric(laps['lap_speed'], errors='coerce')
 
         return laps
@@ -177,6 +185,7 @@ class NASCARDataProcessor:
         stops = []
         for i in data:
             stops.append({
+                'car_number': i.get('vehicle_number'),
                 'driver_name': i.get('driver_name'),
                 'lap': i.get('lap_count'),
                 'manufacturer': i.get('vehicle_manufacturer'),
@@ -223,6 +232,8 @@ class NASCARDataProcessor:
                     })
         lap_events = pd.DataFrame(events) if events else pd.DataFrame()
         if not lap_events.empty:
+            # JSON object keys are strings; as text, lap 100 sorts before lap 2.
+            lap_events['Lap'] = pd.to_numeric(lap_events['Lap'], errors='coerce').astype('Int64')
             lap_events['Flag'] = lap_events['Flag_State'].map(FLAG_CODE)
     
         return pd.DataFrame(lap_events)
