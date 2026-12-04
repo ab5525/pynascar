@@ -4,7 +4,7 @@ import pandas as pd
 import requests
 from .caching import load_schedule, save_schedule
 from .config import get_settings
-from .definitions import tracks_map
+from .definitions import track_type
 
 # endpoint for race list
 #https://cf.nascar.com/cacher/2023/race_list_basic.json
@@ -60,8 +60,6 @@ class Schedule:
             data["scheduled_at"] = local.dt.tz_localize(
                 "America/New_York", ambiguous="NaT", nonexistent="NaT"
             ).dt.tz_convert("UTC")
-        if "track_name" in data.columns:
-            data["track_type"] = data["track_name"].map(tracks_map).fillna("unknown")
         self._set(data)
         self.races = race_list
         # Written after every download, so use_cache=False refreshes the file too.
@@ -72,6 +70,10 @@ class Schedule:
         if "scheduled_at" in data.columns:
             # A csv cache hands the timestamps back as text.
             data["scheduled_at"] = pd.to_datetime(data["scheduled_at"], errors="coerce", utc=True)
+        if "track_name" in data.columns:
+            # Set on every load, so a list cached before a track was added to
+            # the map, or changed type, is not left with the old answer.
+            data["track_type"] = [track_type(name, self.year) for name in data["track_name"]]
         self.data = data
         self.races = data.to_dict(orient="records")
 

@@ -39,7 +39,7 @@ tracks_map = {
     "The Milwaukee Mile": "intermediate",
     "Indianapolis Motor Speedway Road Course": "road course",
     "Texas Motor Speedway": "intermediate",
-    "Atlanta Motor Speedway": "intermediate",
+    "Atlanta Motor Speedway": "superspeedway",
     "Milwaukee Mile Speedway": "intermediate",
     "Kansas Speedway": "intermediate",
     "Bristol Motor Speedway Dirt": "short track",
@@ -67,7 +67,8 @@ tracks_by_type = {
         "Talladega Superspeedway",
         "Michigan International Speedway",
         "Pocono Raceway",
-        "Indianapolis Motor Speedway"
+        "Indianapolis Motor Speedway",
+        "Atlanta Motor Speedway"
     ],
     "intermediate": [
         "Darlington Raceway",
@@ -82,7 +83,6 @@ tracks_by_type = {
         "The Milwaukee Mile",
         "Milwaukee Mile Speedway",
         "Texas Motor Speedway",
-        "Atlanta Motor Speedway",
         "Kansas Speedway",
         "Kentucky Speedway",
         "Chicagoland Speedway",
@@ -126,3 +126,22 @@ tracks_by_type = {
         "Grand Prix of St. Petersburg"
     ]
 }
+
+# Tracks whose type changed: (last season of the old type, old type), oldest
+# first. tracks_map and tracks_by_type hold the current type.
+former_track_types = {
+    # Reprofiled before the 2022 season and raced as a drafting track since.
+    "Atlanta Motor Speedway": [(2021, "intermediate")],
+}
+
+
+def track_type(track_name, year=None):
+    """Type of a track in a given season, or its current type when year is None."""
+    if year is not None:
+        for last_season, old_type in former_track_types.get(track_name, ()):
+            try:
+                if int(year) <= last_season:
+                    return old_type
+            except (TypeError, ValueError):
+                break
+    return tracks_map.get(track_name, "unknown")
