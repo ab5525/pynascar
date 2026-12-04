@@ -9,7 +9,7 @@ from .codes import FLAG_CODE, NAME_MAPPINGS
 from .caching import load_df, save_df
 from .core.base_api import NascarAPI
 from .core.process_data import NASCARDataProcessor
-from .utils import normalize_name
+from .utils import normalize_name, surname_key
 
 
 @dataclass
@@ -174,6 +174,7 @@ class Race:
         self.metadata.distance = weekend_data.get('scheduled_distance')
         self.metadata.scheduled_laps = weekend_data.get('scheduled_laps')
         self.metadata.race_time = weekend_data.get('total_race_time')
+        self.metadata.track_name = weekend_data.get('track_name')
         self.metadata.stage_1_laps = weekend_data.get('stage_1_laps')
         self.metadata.stage_2_laps = weekend_data.get('stage_2_laps')
         self.metadata.stage_3_laps = weekend_data.get('stage_3_laps')
@@ -220,13 +221,25 @@ class Race:
 
     def _process_weekend_run_results(self, run_data: Dict) -> None:
         practice, qualifying = self.data_processor.process_practice_qualifying_data(run_data)
-        self.results.qualifying = qualifying
-        self.results.practice = practice
+        self.results.qualifying = self._name_run_rows(qualifying)
+        self.results.practice = self._name_run_rows(practice)
         if not self.live:
             if not self.results.practice.empty:
                 save_df("practice",  self.results.practice, year=self.metadata.year, series_id=self.metadata.series_id, race_id=self.metadata.race_id)
             if not self.results.qualifying.empty:
                 save_df("qualifying", self.results.qualifying, year=self.metadata.year, series_id=self.metadata.series_id, race_id=self.metadata.race_id)
+
+    def _name_run_rows(self, runs: pd.DataFrame) -> pd.DataFrame:
+        """Give practice and qualifying rows the names the results frame uses."""
+        if runs.empty or 'driver_name' not in runs.columns:
+            return runs
+        runs['driver_name'] = runs['driver_name'].map(normalize_name, na_action='ignore')
+        # Runs before 2020 carry driver IDs but no names.
+        res = self.results.results.reindex(columns=['driver_id', 'driver_name']).dropna()
+        id_to_name = res.drop_duplicates('driver_id').set_index('driver_id')['driver_name']
+        unnamed = runs['driver_name'].isna() | (runs['driver_name'] == '')
+        runs.loc[unnamed, 'driver_name'] = runs.loc[unnamed, 'driver_id'].map(id_to_name)
+        return runs
 
     def _load_telemetry(self):
         if (not self.live) and (not self.reload):
@@ -259,8 +272,13 @@ class Race:
             clean_res['driver_name'] = clean_res['driver_name'].map(normalize_name)
             name_to_id = clean_res[['driver_name', 'driver_id']].drop_duplicates("driver_name").set_index("driver_name")["driver_id"]
 
-            self.telemetry.lap_times['driver_name'] = self.telemetry.lap_times['driver_name'].map(normalize_name)
-            self.telemetry.lap_times['driver_id'] = self.telemetry.lap_times['driver_name'].map(name_to_id)
+            laps = self.telemetry.lap_times
+            laps['driver_name'] = laps['driver_name'].map(normalize_name)
+            # The lap feed carries the driver ID. The two feeds do not always
+            # spell a name the same way, so match by name only without an ID.
+            feed_id = pd.to_numeric(laps.pop('driver_id'), errors='coerce')
+            by_name = pd.to_numeric(laps['driver_name'].map(name_to_id), errors='coerce')
+            laps['driver_id'] = feed_id.where(feed_id > 0, by_name).astype('Int64')
 
         if not self.live:
             save_df("laps", self.telemetry.lap_times, year=self.metadata.year, series_id=self.metadata.series_id, race_id=self.metadata.race_id)
@@ -280,9 +298,33 @@ class Race:
             clean_res['driver_name'] = clean_res['driver_name'].map(normalize_name)
             name_to_id = clean_res[['driver_name', 'driver_id']].drop_duplicates("driver_name").set_index("driver_name")["driver_id"]
             name_to_num = clean_res[['driver_name', 'car_number']].drop_duplicates("driver_name").set_index("driver_name")["car_number"]
+            numbered = clean_res.dropna(subset=['car_number']).copy()
+            numbered['car_number'] = numbered['car_number'].astype(str)
+            numbered = numbered.drop_duplicates('car_number', keep=False).set_index('car_number')
 
-            self.telemetry.pit_stops['driver_id'] = self.telemetry.pit_stops['driver_name'].map(name_to_id)
-            self.telemetry.pit_stops['car_number'] = self.telemetry.pit_stops['driver_name'].map(name_to_num)
+            # The pit feed names the car, and its driver names do not always
+            # match the results spelling ("Nick Sanchez" / "Nicholas Sanchez"),
+            # so match on the car when the surname agrees and on the name
+            # otherwise. The surname check keeps out stops from another race,
+            # which some archived pit feeds contain.
+            pits = self.telemetry.pit_stops
+            feed_num = pits.pop('car_number').map(lambda n: None if pd.isna(n) else str(n))
+            car_surname = feed_num.map(numbered['driver_name'].map(surname_key))
+            pit_surname = pits['driver_name'].map(surname_key)
+            same_car = car_surname.notna() & ((pit_surname == car_surname) | (pit_surname == ''))
+            by_number = pd.to_numeric(feed_num.map(numbered['driver_id']), errors='coerce').where(same_car)
+            by_name = pd.to_numeric(pits['driver_name'].map(name_to_id), errors='coerce')
+            pits['driver_id'] = by_number.where(same_car, by_name).astype('Int64')
+            pits['car_number'] = feed_num.where(same_car, pits['driver_name'].map(name_to_num))
+
+            matched = pits['driver_id'].notna().mean()
+            if not self.results.results.empty and matched < 0.5:
+                warnings.warn(
+                    f"Race {self.metadata.race_id}: the pit feed does not describe this race "
+                    f"({matched:.0%} of its stops match the results); ignoring it.",
+                    stacklevel=2,
+                )
+                self.telemetry.pit_stops = pd.DataFrame()
 
         if not self.live:
             save_df("pit_stops", self.telemetry.pit_stops, year=self.metadata.year, series_id=self.metadata.series_id, race_id=self.metadata.race_id)
@@ -346,6 +388,21 @@ class Race:
         self.driver_data.driver_stats_advanced = self.data_processor.process_adv_driver_data(adv_driver_stats_data)
         if (not self.driver_data.driver_stats_advanced.empty) and ('driver_name' in self.driver_data.driver_stats_advanced.columns):
             self.driver_data.driver_stats_advanced['driver_name'] = self.driver_data.driver_stats_advanced['driver_name'].map(normalize_name)
+
+        # The archived live feed is sometimes a test session or another event
+        # filed under this race ID: a handful of cars with no driver, or a
+        # different field. Keep it only when it is this race's field.
+        adv = self.driver_data.driver_stats_advanced
+        entered = pd.to_numeric(self.results.results.reindex(columns=['driver_id'])['driver_id'], errors='coerce').dropna()
+        if not adv.empty and not entered.empty:
+            matched = pd.to_numeric(adv['driver_id'], errors='coerce').isin(entered)
+            if matched.mean() < 0.5 or matched.sum() < 0.5 * len(entered):
+                warnings.warn(
+                    f"Race {self.metadata.race_id}: the live feed does not describe this race "
+                    f"({int(matched.sum())} of its {len(adv)} cars are in the results); ignoring it.",
+                    stacklevel=2,
+                )
+                self.driver_data.driver_stats_advanced = pd.DataFrame()
 
 
         if not self.live:
